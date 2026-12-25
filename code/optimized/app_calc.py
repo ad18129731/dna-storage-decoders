@@ -1,0 +1,162 @@
+import numpy as np
+
+
+def app_calc(Y, THETA, a_priori_probs, p_ins, p_del, Dmin, Dmax, p_sub=np.eye(4),
+             dtype=np.float64, chunk_bytes=256 * 2**20):
+    # Same inputs/outputs as the original. Extra knobs:
+    #   dtype        = np.float64 (default, matches the original) or np.float32 (about 2x less memory traffic)
+    #   chunk_bytes  = memory budget for the batched final combine step
+    #
+    # Assumes THETA is non-negative (probability-like vectors). Everything that is rescaled is
+    # scale-invariant per read, so results match the original up to floating point rounding.
+    #
+    # Layout: every per-read quantity is stored as [read t, ...] (r x m, r x z), not m x r, so the
+    # leave-one-out cumprods run along axis 0 (vectorised over the contiguous symbol axis) and the
+    # rescaling happens on the small r x z arrays instead of the large r x m ones.
+    THETA = np.asarray(THETA, dtype=dtype)
+    a_priori_probs = np.asarray(a_priori_probs, dtype=dtype)
+    p_sub = np.asarray(p_sub, dtype=dtype)
+    r = len(Y)
+    n = len(a_priori_probs)
+    m = len(THETA)
+    z = THETA.shape[1]
+    D = np.arange(Dmin, Dmax + 1)
+    ND = len(D)
+
+    p_stay = (1 - p_ins * (D < Dmax) - p_del * (D > Dmin)).astype(dtype)
+    p_up = (p_ins * (D < Dmax)).astype(dtype)
+    p_down = (p_del * (D > Dmin)).astype(dtype)
+
+    PAD = max(-Dmin, Dmax) + 2
+    width = max(max(len(read) for read in Y), n) + 2 * PAD + 2
+    read_probs = np.zeros((r, width, z), dtype=dtype)
+    for t in range(r):
+        read = np.asarray(Y[t], dtype=int)
+        read_probs[t, PAD:PAD + len(read)] = p_sub[read]
+    read_index = np.arange(n)[:, None] + D[None, :] + PAD            # n x ND
+
+    tail = np.array([len(read) for read in Y]) - n
+    valid = (tail >= Dmin) & (tail <= Dmax)
+
+    theta_colsum = THETA.sum(axis=0)    # z; (THETA @ x) has a positive entry  <=>  theta_colsum @ x > 0
+
+    # ---- phi terms are built per position (or per chunk), never for all n at once ----
+    def phis(i):
+        base = read_probs[:, read_index[i]]            # r x ND x z
+        nxt = read_probs[:, read_index[i] + 1]
+        return p_stay[None, :, None] * base, p_up[None, :, None] * base * nxt
+
+    def bmv(v, A):
+        # batched vec-mat over reads: v r x ND, A r x ND x z -> r x z (BLAS batched matmul)
+        return np.matmul(v[:, None, :], A)[:, 0, :]
+
+    def shift_down(x):   # out[..., d] = x[..., d - 1]
+        out = np.zeros_like(x)
+        out[..., 1:] = x[..., :-1]
+        return out
+
+    def shift_up(x):     # out[..., d] = x[..., d + 1]
+        out = np.zeros_like(x)
+        out[..., :-1] = x[..., 1:]
+        return out
+
+    def normalise(x):
+        total = x.sum(axis=1, keepdims=True)
+        total[total == 0] = 1.0
+        return x / total
+
+    def chi_to_theta(Mx, Th_T):
+        # Mx: r x z. Rescale on the small array BEFORE the GEMM; Th_T: z x m_active. Returns r x m_active.
+        peak = Mx.max(axis=1)
+        usable = valid & ((Mx @ theta_colsum) > 0)
+        Mx = Mx / np.where(peak > 0, peak, 1.0)[:, None]
+        M = Mx @ Th_T
+        M[~usable] = 1.0
+        return M
+
+    def theta_to_x(M, Th_prior):
+        # leave-one-out product over reads (prefix * suffix, no division), then ONE GEMM with the
+        # prior folded into Th_prior (m_active x z). Rescale afterwards on the r x z result.
+        k = M.shape[1]
+        prefix = np.empty((r, k), dtype=dtype)
+        suffix = np.empty((r, k), dtype=dtype)
+        prefix[0] = 1.0
+        suffix[-1] = 1.0
+        if r > 1:
+            np.cumprod(M[:-1], axis=0, out=prefix[1:])
+            suffix[:-1] = np.cumprod(M[:0:-1], axis=0)[::-1]
+        prefix *= suffix
+        Mx = prefix @ Th_prior                          # r x z
+        s = Mx.max(axis=1)
+        s[s == 0] = 1.0
+        return Mx / s[:, None]
+
+    def step_x(Mx, i):
+        # prune symbols with zero prior: they contribute exactly zero to theta_to_x
+        act = np.flatnonzero(a_priori_probs[i] > 0)
+        Th = THETA[act]
+        return theta_to_x(chi_to_theta(Mx, Th.T), Th * a_priori_probs[i, act, None])
+
+    def gains(stay, ins, L):
+        # L: r x z letter guess
+        g_stay = np.matmul(stay, L[:, :, None])[..., 0]
+        g_ins = np.matmul(ins, L[:, :, None])[..., 0]
+        g_del = L.sum(axis=1)[:, None] * p_down[None, :]
+        return g_stay, g_ins, g_del
+
+    # FORWARD
+    M_d_phi = np.zeros((r, n + 1, ND), dtype=dtype)
+    M_d_phi[:, 0, -Dmin] = 1.0
+    for i in range(n):
+        fd = M_d_phi[:, i]
+        stay, ins = phis(i)
+        Mx = bmv(fd, stay + ins + p_down[None, :, None])
+        L = step_x(Mx, i)
+        gs, gi, gd = gains(stay, ins, L)
+        M_d_phi[:, i + 1] = normalise(fd * gs + shift_down(fd * gi) + shift_up(fd * gd))
+
+    # BACKWARD
+    M_d_phi_back = np.zeros((r, n + 1, ND), dtype=dtype)
+    M_d_phi_back[valid, n, tail[valid] - Dmin] = 1.0
+    M_d_phi_back[~valid, n] = 1.0 / ND
+    for i in reversed(range(n)):
+        bd = M_d_phi_back[:, i + 1]
+        bdu, bdd = shift_up(bd), shift_down(bd)
+        stay, ins = phis(i)
+        Mx = bmv(bd, stay) + bmv(bdu, ins) + (bdd * p_down[None, :]).sum(axis=1)[:, None]
+        L = step_x(Mx, i)
+        gs, gi, gd = gains(stay, ins, L)
+        M_d_phi_back[:, i] = normalise(bd * gs + bdu * gi + bdd * gd)
+
+    # COMBINE: no dependence between positions, so batch chunks of positions into one big GEMM each
+    APP = np.zeros((n, m), dtype=dtype)
+    itemsize = np.dtype(dtype).itemsize
+    c = max(1, int(chunk_bytes // (r * max(m, ND * z) * itemsize)))
+    for i0 in range(0, n, c):
+        i1 = min(n, i0 + c)
+        cc = i1 - i0
+        fd = M_d_phi[:, i0:i1]                              # r x cc x ND
+        bd = M_d_phi_back[:, i0 + 1:i1 + 1]
+        bdu, bdd = shift_up(bd), shift_down(bd)
+        ridx = read_index[i0:i1]                            # cc x ND
+        base = read_probs[:, ridx]                          # r x cc x ND x z
+        nxt = read_probs[:, ridx + 1]
+        A = (base * (p_stay * bd)[..., None]
+             + base * nxt * (p_up * bdu)[..., None]
+             + (p_down * bdd)[..., None])
+        Mx = np.matmul(fd.reshape(-1, 1, ND), A.reshape(-1, ND, z))[:, 0, :]   # (r*cc) x z
+
+        peak = Mx.max(axis=1)
+        usable = np.broadcast_to(valid[:, None], (r, cc)).reshape(-1) & ((Mx @ theta_colsum) > 0)
+        Mct = (Mx / np.where(peak > 0, peak, 1.0)[:, None]) @ THETA.T          # (r*cc) x m, one big GEMM
+        with np.errstate(divide='ignore'):
+            np.log(Mct, out=Mct)
+        Mct[~usable] = 0.0                                  # unusable reads contribute log(1) = 0
+        log_psi = Mct.reshape(r, cc, m).sum(axis=0)         # cc x m
+        pk = log_psi.max(axis=1)
+        ok = np.isfinite(pk)
+        if ok.any():
+            e = np.exp(log_psi[ok] - pk[ok, None])
+            APP[i0:i1][ok] = e / e.sum(axis=1, keepdims=True)
+
+    return APP

@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Figure 14 · Compare four decoders</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f6f8fa;color:#163348;font:16px/1.4 Arial,Helvetica,sans-serif}
+main{max-width:1130px;margin:auto;padding:26px 22px}
+h1{font-size:clamp(24px,4vw,34px);margin:4px 0}
+.sub,small,footer{color:#496476}
+small{font-size:13px;display:block}
+footer{font-size:14px;margin-top:16px}
+footer a{color:#006a60}
+.controls,.legend,.row{display:flex;align-items:center;gap:10px 24px;flex-wrap:wrap}
+.controls{justify-content:space-between;margin:20px 0 10px}
+select,button{appearance:auto;background:white;padding:6px 10px;color:inherit;font:inherit;border:1px solid #c1d2df;border-radius:6px;cursor:pointer}
+select{margin-left:5px}
+input{accent-color:#006e66}
+section{background:white;border:1px solid #d8e1e7;border-radius:10px;padding:16px}
+.row{justify-content:space-between}
+.legend{font-size:14px;gap:6px 19px}
+.legend span{font-weight:bold}
+#plot{width:100%;min-width:710px;display:block;touch-action:pan-y}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td,th{border-bottom:1px solid #dce3e8;padding:8px 12px}
+td:first-child,th:first-child{text-align:left}
+thead th{font-size:13px;color:#456275;font-weight:normal}
+tbody th{border-left:3px solid var(--clr);color:var(--clr)}
+h2{font-size:19px;margin:8px 0}
+#slider{flex:1;min-width:100px;cursor:pointer}
+.sel{display:flex;align-items:center;gap:16px;margin:5px 0 0}
+#point{min-width:95px;font-weight:bold}
+@media(max-width:650px){main{padding:15px 8px}section{padding:9px}td,th{padding:7px}table{font-size:14px}}
+</style>
+<main>
+<small>POSTERIOR FEEDBACK &nbsp; / &nbsp; FIGURE 14 &nbsp; / &nbsp; CH-1, M = 768</small>
+<h1>Block error rate by read depth</h1>
+<div class="sub">100 matched blocks per point · Four optimized decoders · Up to 20 rounds of 20 LDPC iterations</div>
+<div class="controls">
+<label>Reads per word <select id="depth"><option>50</option><option>60</option><option>70</option><option>80</option><option>90</option><option selected>100</option></select></label>
+<label><input type="checkbox" id="extra"> Extended 100-read sweep</label>
+<label>Vertical axis <select id="metric"><option value="log">BLER · log</option><option value="linear">BLER · linear</option><option value="time">Seconds per block</option></select></label>
+</div>
+<section>
+<div class="legend" id="legend"></div>
+<div class="scroll"><svg viewBox="0 0 1030 377" id="plot" role="img" aria-label="Curves of the four decoders. Select a point with the slider to read its full measurements."></svg></div>
+<div class="sel"><output id="point" for="slider"></output><input type="range" id="slider" min="0" max="6" value="6" step="1" aria-label="Select error scale"></div>
+<div class="row"><h2>Selected measurements</h2><small id="pub"></small></div>
+<div class="scroll">
+<table><thead><tr><th>Method</th><th>Failures</th><th>BLER</th><th>95% interval</th><th>Mean time</th><th>Total time</th><th>Undetected</th></tr></thead><tbody id="values"></tbody></table>
+</div>
+<small style="margin-top:12px" id="note"></small>
+</section>
+<footer>Exact pointwise binomial intervals. Zero failures give a 3.62% upper limit. Timings include all retries and failures. At 50–90 reads each branch is charged the full shared first round. The 100-read runs were timed separately. Compare times at the same depth and scale. <a href="https://doi.org/10.1109/ACCESS.2026.3672396">Kaneko &amp; Shibata, IEEE Access (2026), Fig. 14</a> supplies the digitized APP reference. The local posterior rule is an implementation choice.</footer>
+</main>
+<script>
+const TABLE=/*TABLE*/{};
+const by=id=>document.getElementById(id);
+const methods=['Full APP','D-APP','AGP','D-AGP'],colors=['#225BAC','#8052A2','#BE4514','#007761'];
+const pct=v=>(v*100).toFixed(2)+'%';
+let grid=[],d,anchor,scale;
+function reset(){
+  const r=Number(by('depth').value);
+  by('extra').disabled=r!==100;
+  d=TABLE[r];
+  grid=Object.keys(d).map(Number).filter(a=>d[a].paper!==null||(r===100&&by('extra').checked)).sort((a,b)=>a-b);
+  by('slider').max=grid.length-1;
+  by('slider').value=grid.length-1;
+  draw();
+}
+function draw(){
+  const i=Number(by('slider').value),a=grid[i],c=d[a],metric=by('metric').value;
+  const time=metric==='time',log=metric==='log';
+  const limit=time?Math.ceil(Math.max(...grid.flatMap(t=>methods.map(m=>d[t][m][3])))*2)/2:1;
+  const y=v=>log?40-50*Math.log10(v):290-250*v/limit;
+  anchor=grid[0];scale=892/(grid[grid.length-1]-anchor);
+  const x=t=>94+(t-anchor)*scale;
+  let svg='';
+  const line=(x1,y1,x2,y2,stroke,w=1,dash='')=>svg+='<line x1="'+x1+'" y1="'+y1+'" x2="'+x2+'" y2="'+y2+'" stroke="'+stroke+'" stroke-width="'+w+'" stroke-dasharray="'+dash+'"/>';
+  const label=(x,y,s,anc='middle',col='#466276')=>svg+='<text x="'+x+'" y="'+y+'" text-anchor="'+anc+'" fill="'+col+'" font-size="13">'+s+'</text>';
+  if(log){
+    svg+='<rect x="76" y="302" width="930" height="22" rx="3" fill="#eef4f6"/>';
+    label(65,318,'0 / 100','end');
+  }
+  for(let k=0;k<=5;k++){
+    const v=log?10**(-k):k*limit/5;
+    line(76,y(v),1006,y(v),'#dfe7ec');
+    label(65,y(v)+5,time?v.toFixed(1)+' s':log?['100%','10%','1%','0.1%','0.01%','0.001%'][k]:Math.round(v*100)+'%','end');
+  }
+  line(x(a),20,x(a),330,'#768e9e',1.4,'3 4');
+  for(const t of grid)label(x(t),345,(t/100).toFixed(2),'middle',a===t?'#102939':'#466276');
+  label(538,370,'Error scale α');
+  const tracks=time?methods:[...methods,'Paper'];
+  tracks.forEach((m,j)=>{
+    const paper=j===4,col=paper?'#4e6272':colors[j];
+    let prev=null;
+    grid.forEach(t=>{
+      const row=d[t][m],v=paper?d[t].paper:time?row[3]:row[0]/100;
+      if(v===null){prev=null;return;}
+      const xx=x(t)+(paper?0:(j-1.5)*5.1),yy=log&&v===0?313:y(v);
+      if(log&&v===0){prev=null;}
+      else{
+        if(prev)line(prev[0],prev[1],xx,yy,col,paper?1.8:2.3,paper?'6 4':'');
+        prev=[xx,yy];
+      }
+      const size=t===a?4.4:3;
+      svg+='<circle cx="'+xx+'" cy="'+yy+'" r="'+size+'" stroke="'+(paper?col:'white')+'" stroke-width="1" fill="'+(paper?'white':col)+'"><title>'+m+' · α = '+(t/100).toFixed(2)+' · '+(time?v.toFixed(3)+' s':paper?(v*100).toPrecision(3)+'%':row[0]+'%')+'</title></circle>';
+    });
+  });
+  by('legend').innerHTML=methods.map((m,j)=>'<span style="color:'+colors[j]+'">● '+m+'</span>').join('')+(time?'':'<span style="color:#4e6272">┄ Published APP</span>');
+  by('plot').innerHTML=svg;
+  by('point').textContent='α = '+(a/100).toFixed(2);
+  by('pub').textContent=c.paper===null?'Beyond the published α range for this depth':'Published APP ≈ '+(100*c.paper).toPrecision(3)+'%';
+  by('values').innerHTML=methods.map((m,j)=>{
+    const [k,lo,hi,s,t,u]=c[m];
+    return '<tr><th style="--clr:'+colors[j]+'">'+m+'</th>'+[k+' / 100',k+'%',pct(lo)+' – '+pct(hi),s.toFixed(3)+' s',t.toFixed(2)+' s',u].map(v=>'<td>'+v+'</td>').join('')+'</tr>';
+  }).join('');
+  by('note').textContent=(log?'The shaded row holds zero observations outside the log scale. ':'')+'Points are offset horizontally for visibility. Choose α on the chart or use the slider. Undetected errors pass the parity check and count toward BLER.';
+}
+by('depth').onchange=reset;
+by('extra').onchange=reset;
+by('metric').onchange=draw;
+by('slider').oninput=draw;
+by('plot').onclick=e=>{
+  const box=by('plot').getBoundingClientRect(),v=anchor+((e.clientX-box.left)*1030/box.width-94)/scale;
+  by('slider').value=grid.reduce((best,t,i)=>Math.abs(t-v)<Math.abs(grid[best]-v)?i:best,0);
+  draw();
+};
+reset();
+</script>
+</html>
